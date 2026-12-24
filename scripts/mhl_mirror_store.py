@@ -128,7 +128,8 @@ class R2:
         self.wrangler = os.path.join(project_root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
 
     def _run(self, args):
-        r = subprocess.run(['node', self.wrangler, *args], cwd=self.root, capture_output=True, text=True, encoding='utf-8', errors='replace')
+        r = subprocess.run(['node', self.wrangler, *args], cwd=self.root, capture_output=True, text=True,
+                           encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
         if r.returncode != 0:
             raise RuntimeError(f'wrangler {" ".join(args[:4])} failed (exit {r.returncode}): '
                                f'{(r.stderr or r.stdout).strip()[-800:]}')

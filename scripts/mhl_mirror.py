@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -39,6 +40,7 @@ LOCK = os.path.join(STATE, 'run.lock')
 CLASSES = set('ABCDE')
 PUBLISH_EVERY = 20
 MAX_CONSECUTIVE_ERRORS = 5
+COVERAGE_BATCH = 50
 ONLY = None
 
 
@@ -67,6 +69,25 @@ def catalogue_stations():
 def naive(ts):
     """KiWIS from/to: naive Sydney-local, as MHL expects."""
     return ts[:19]
+
+
+def year_windows(start, end):
+    """[(from, to), ...] covering start..end one calendar year at a time.
+
+    KiWIS refuses a request by the length of its range (HTTP 500 TooManyResults, limit
+    950000 values), however few values the range holds.
+    """
+    out = []
+    while start[:4] < end[:4]:
+        next_year = f'{int(start[:4]) + 1}-01-01T00:00:00'
+        out.append((start, next_year))
+        start = next_year
+    return out + [(start, end)]
+
+
+def is_after(ts, last):
+    """True when ts is later than the last mirrored timestamp (or nothing is mirrored)."""
+    return not last or store.epoch(ts) > store.epoch(last)
 
 
 def live_path(ts_id, year):
@@ -186,18 +207,61 @@ class Runner:
         if did_work:
             self.incremental()
 
+    def ends_at_mhl(self, ts_ids):
+        """{ts_id: timestamp MHL's record ends at}. A gauge left out is asked for values as usual."""
+        ends = {}
+        for i in range(0, len(ts_ids), COVERAGE_BATCH):
+            try:
+                found = self.kiwis.coverages(ts_ids[i:i + COVERAGE_BATCH])
+            except FetchError as err:
+                self.log(f'WARNING coverage request failed, asking those gauges for values instead: {err}')
+                continue
+            ends.update({ts_id: to for ts_id, (_, to) in found.items() if to})
+        return ends
+
     def incremental(self):
         stations = catalogue_stations()
         self.log('incremental: appending new values to fully mirrored stations')
+        outcome = {}
+        try:
+            self.append_new(stations, outcome)
+        finally:
+            self.report(stations, outcome)
+        self.save(publish=True)
+
+    def report(self, stations, outcome):
+        """Count every gauge once and name each one that is not up to date."""
+        for ts_id in stations:
+            outcome.setdefault(ts_id, 'not reached')
+        counts = Counter(outcome.values())
+        self.log(f'incremental result: {len(stations)} gauges: '
+                 + ', '.join(f'{n} {what}' for what, n in counts.most_common()))
+        for ts_id, what in outcome.items():
+            if what not in ('updated', 'nothing new'):
+                self.log(f'  NOT UPDATED {ts_id} {stations[ts_id]}: {what}')
+
+    def append_new(self, stations, outcome):
         now = datetime.now()
-        for ts_id, name in stations.items():
-            e = self.manifest['stations'].get(ts_id)
-            if not e or not e.get('fully_mirrored'):
-                continue
+        mirrored = []
+        for ts_id in stations:
+            e = self.manifest['stations'].get(ts_id) or {}
+            if e.get('fully_mirrored'):
+                mirrored.append(ts_id)
+            else:
+                no_data = 'first_year' in e and e['first_year'] is None
+                outcome[ts_id] = 'no data at MHL' if no_data else 'left to backfill'
+        ends = self.ends_at_mhl(mirrored)
+        for ts_id in mirrored:
+            name, e = stations[ts_id], self.manifest['stations'][ts_id]
             last = e.get('last_timestamp')
+            if ts_id in ends and not is_after(ends[ts_id], last):
+                outcome[ts_id] = 'nothing new'
+                continue
             start = naive(last) if last else f'{self.current_year}-01-01T00:00:00'
+            end = (now + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S')
+            outcome[ts_id] = 'failed'
             try:
-                raw = self.kiwis.values(ts_id, start, (now + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S'))
+                raw = [r for window in year_windows(start, end) for r in self.kiwis.values(ts_id, *window)]
             except FetchError as err:
                 self.failed(f'incremental {ts_id}', err)
                 continue
@@ -206,17 +270,20 @@ class Runner:
                 newest = max(raw, key=lambda r: store.epoch(r[0]))[0]
                 if not e.get('coverage_to') or store.epoch(newest) > store.epoch(e['coverage_to']):
                     e['coverage_to'] = newest
-            appended = 0
+            appended = uploads = 0
             try:
                 for year in new_years:
                     old = read_year(self.r2, ts_id, year) if year in e.get('years', []) else []
                     rows = store.merge_rows(old, store.rows_for_year(raw, year))
-                    if year in e.get('years', []) and len(rows) == len(old):
+                    # The local file is ahead of R2 when an earlier upload failed: upload it again.
+                    ahead = bool(rows) and is_after(rows[-1][0], e.get('last_timestamp'))
+                    if year in e.get('years', []) and len(rows) == len(old) and not ahead:
                         continue
                     size = put_year(self.r2, ts_id, year, rows, self.current_year)
                     store.record_year(e, year, rows, self.current_year)
                     self.uploaded(size)
-                    appended += len(rows) - len(old)
+                    uploads += 1
+                    appended += sum(1 for r in rows if is_after(r[0], last))
             except (FetchError, RuntimeError, ValueError) as err:
                 self.failed(f'incremental {ts_id}', err)
                 continue
@@ -226,8 +293,9 @@ class Runner:
                     e['complete_years'] = sorted(set(e['complete_years']) | {y})
             e['fully_mirrored'] = store.is_fully_mirrored(e, self.current_year)
             self.log(f'  {ts_id} {name}: +{appended} rows, last {e.get("last_timestamp")}')
+            outcome[ts_id] = 'updated' if uploads else 'nothing new'
+            self.consecutive_errors = 0
             self.save()
-        self.save(publish=True)
 
 
 def acquire_lock(log):
@@ -298,7 +366,7 @@ def main(argv):
     started = time.monotonic()
     try:
         getattr(runner, mode)()
-        code = 0
+        code = 1 if runner.errors else 0  # a run that missed a gauge must not look like a success
     except ChallengeError as err:
         halt(log, err, runner)
         code = 2

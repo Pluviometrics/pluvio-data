@@ -57,10 +57,20 @@ than 7 days from it and fetches the last 7 days from MHL directly.
 | Scheduled task (user Mark) | Command | Cadence |
 |---|---|---|
 | `Pluvio MHL Mirror Backfill` | `cmd.exe /c py scripts\mhl_mirror.py backfill` | at logon and hourly. It resumes from the manifest and exits at once when nothing is pending |
-| `Pluvio MHL Mirror Daily` | `cmd.exe /c py scripts\mhl_mirror.py incremental` | daily 04:15 |
+| `Pluvio MHL Mirror Daily` | `pythonw.exe scripts\mhl_mirror.py incremental` (`pythonw.exe` by its full path; Task Scheduler does not find it by name) | daily 04:15 |
 
 - Every MHL request goes through `curl.exe` with its default User-Agent and no
-  added headers. Requests run one at a time, one ts_id-year each, at least 2 s apart.
+  added headers. Requests run one at a time, at least 2 s apart, and a values request
+  covers at most one calendar year of one ts_id. KiWIS refuses longer ranges by their
+  length (HTTP 500 `TooManyResults`, limit 950000 values), even when they hold no data.
+- The daily run first asks MHL where each gauge's record ends (50 gauges per request)
+  and skips gauges with nothing newer than the mirror.
+- A gauge that fails is skipped and the run carries on. Five failures in a row end the
+  run. The log ends with a count of all gauges and a `NOT UPDATED` line for each one
+  that failed, was not reached, or has no data at MHL.
+- Exit codes: 0 no errors (or another run holds the lock), 1 at least one error, 2 stopped on a
+  challenge, 3 `HALTED` present. The daily task runs `pythonw.exe` directly so that Task
+  Scheduler shows the code; `conhost.exe --headless` always reports 0.
 - A 403, a 429 or a Cloudflare challenge stops the run and writes
   `outputs\mhl_mirror\HALTED`. Both tasks then refuse to start until that file
   is deleted by hand. Nothing retries around a challenge.

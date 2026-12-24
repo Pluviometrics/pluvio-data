@@ -28,6 +28,15 @@ class FetchError(Exception):
     """Any other failure (network, timeout, 5xx, bad JSON). Skippable for this run."""
 
 
+def error_text(body):
+    """What MHL said: KiWIS errors are {"type": "error", "code", "message"}."""
+    try:
+        doc = json.loads(body)
+        return f'{doc["code"]}: {doc["message"]}'
+    except (ValueError, KeyError, TypeError):
+        return body[:200].decode('latin-1').strip() or 'empty body'
+
+
 def classify(status, headers, body):
     """Return the decoded JSON, or raise ChallengeError / FetchError."""
     mitigated = headers.get('cf-mitigated', '')
@@ -37,7 +46,7 @@ def classify(status, headers, body):
         detail = f'cf-mitigated={mitigated or "-"} content-type={ctype or "-"}'
         raise ChallengeError(None, status, detail)
     if status != 200:
-        raise FetchError(f'HTTP {status} content-type={ctype or "-"}')
+        raise FetchError(f'HTTP {status} {error_text(body)}')
     try:
         return json.loads(body)
     except ValueError as e:
@@ -77,7 +86,8 @@ class Kiwis:
         started = time.monotonic()
         try:
             r = subprocess.run(['curl.exe', '-sS', '--max-time', str(TIMEOUT_S), '-D', hpath, '-o', bpath, url],
-                               capture_output=True, text=True, encoding='utf-8', errors='replace')
+                               capture_output=True, text=True, encoding='utf-8', errors='replace',
+                               creationflags=subprocess.CREATE_NO_WINDOW)
             self.last_end = time.monotonic()
             self.requests += 1
             if r.returncode != 0:
@@ -99,13 +109,14 @@ class Kiwis:
             e.url = url
             raise
 
+    def coverages(self, ts_ids):
+        """{ts_id: (from, to)} for several series in one request; None where KiWIS lists none."""
+        rows = self.get(f'request=getTimeseriesList&ts_id={",".join(ts_ids)}&returnfields=ts_id,coverage')
+        return {str(r[0]): (r[1] or None, r[2] or None) for r in (rows[1:] if isinstance(rows, list) else [])}
+
     def coverage(self, ts_id):
         """(from, to) timestamps of the series, or (None, None) when KiWIS lists none."""
-        rows = self.get(f'request=getTimeseriesList&ts_id={ts_id}&returnfields=ts_id,coverage')
-        for row in rows[1:] if isinstance(rows, list) else []:
-            if str(row[0]) == str(ts_id):
-                return row[1] or None, row[2] or None
-        return None, None
+        return self.coverages([str(ts_id)]).get(str(ts_id), (None, None))
 
     def values(self, ts_id, start, end):
         """Raw [[timestamp, value], ...] between two naive Sydney-local timestamps."""
