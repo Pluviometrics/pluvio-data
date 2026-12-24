@@ -56,8 +56,8 @@ than 7 days from it and fetches the last 7 days from MHL directly.
 
 | Scheduled task (user Mark) | Command | Cadence |
 |---|---|---|
-| `Pluvio MHL Mirror Backfill` | `cmd.exe /c py scripts\mhl_mirror.py backfill` | at logon and hourly. It resumes from the manifest and exits at once when nothing is pending |
-| `Pluvio MHL Mirror Daily` | `pythonw.exe scripts\mhl_mirror.py incremental` (`pythonw.exe` by its full path; Task Scheduler does not find it by name) | daily 04:15 |
+| `Pluvio MHL Mirror Backfill` | `pythonw.exe scripts\mhl_mirror.py backfill` | at logon and hourly. It resumes from the manifest and exits at once when nothing is pending |
+| `Pluvio MHL Mirror Daily` | `pythonw.exe scripts\mhl_mirror.py incremental` | daily 04:15 |
 
 - Every MHL request goes through `curl.exe` with its default User-Agent and no
   added headers. Requests run one at a time, at least 2 s apart, and a values request
@@ -69,8 +69,8 @@ than 7 days from it and fetches the last 7 days from MHL directly.
   run. The log ends with a count of all gauges and a `NOT UPDATED` line for each one
   that failed, was not reached, or has no data at MHL.
 - Exit codes: 0 no errors (or another run holds the lock), 1 at least one error, 2 stopped on a
-  challenge, 3 `HALTED` present. The daily task runs `pythonw.exe` directly so that Task
-  Scheduler shows the code; `conhost.exe --headless` always reports 0.
+  challenge, 3 `HALTED` present. Both tasks run `pythonw.exe` directly, by its full path,
+  so that Task Scheduler shows the code; `conhost.exe --headless` always reports 0.
 - A 403, a 429 or a Cloudflare challenge stops the run and writes
   `outputs\mhl_mirror\HALTED`. Both tasks then refuse to start until that file
   is deleted by hand. Nothing retries around a challenge.
